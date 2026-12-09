@@ -1,0 +1,61 @@
+import unittest
+from unittest.mock import patch
+
+from aiohttp import web
+import bot
+
+
+class NvidiaTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.status = 200
+        self.payload = {"choices": [{"message": {"content": "Сайн байна уу!"}}]}
+        self.request = None
+
+        async def handler(request):
+            self.request = await request.json()
+            self.authorization = request.headers.get("Authorization")
+            return web.json_response(self.payload, status=self.status)
+
+        app = web.Application()
+        app.router.add_post('/chat/completions', handler)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, '127.0.0.1', 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.config = patch.multiple(bot, NVIDIA_API_KEY='test-key', NVIDIA_BASE_URL=f'http://127.0.0.1:{port}', NVIDIA_MODEL='test-model')
+        self.config.start()
+
+    async def asyncTearDown(self):
+        self.config.stop()
+        await self.runner.cleanup()
+
+    async def test_answer_sends_system_context_and_bearer_key(self):
+        self.assertEqual(await bot.ask_hackathon_ai('When?'), 'Сайн байна уу!')
+        self.assertEqual(self.authorization, 'Bearer test-key')
+        self.assertEqual(self.request['model'], 'test-model')
+        self.assertEqual(self.request['messages'], [
+            {'role': 'system', 'content': bot.SYSTEM_INSTRUCTION},
+            {'role': 'user', 'content': 'When?'},
+        ])
+
+    async def test_missing_key_does_not_send_request(self):
+        with patch.object(bot, 'NVIDIA_API_KEY', ''):
+            self.assertIn('NVIDIA_API_KEY', await bot.ask_hackathon_ai('test'))
+        self.assertIsNone(self.request)
+
+    async def test_rate_limit_and_auth_errors(self):
+        for status, expected in [(429, '⏳'), (401, '🔑'), (403, '🔑'), (500, '⚠️')]:
+            self.status = status
+            self.assertIn(expected, await bot.ask_hackathon_ai('test'))
+
+    async def test_empty_and_malformed_responses(self):
+        for payload in [{}, {'choices': []}, {'choices': [{'message': {'content': None}}]}]:
+            self.payload = payload
+            self.assertIn('support-ticket', await bot.ask_hackathon_ai('test'))
+
+    async def test_long_answer_fits_discord(self):
+        self.payload['choices'][0]['message']['content'] = 'a' * 2200
+        answer = await bot.ask_hackathon_ai('test')
+        self.assertEqual(len(answer), 1900)
+        self.assertTrue(answer.endswith('...'))
