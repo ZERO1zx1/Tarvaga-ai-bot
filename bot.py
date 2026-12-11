@@ -26,7 +26,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 BOT_DISPLAY_NAME = "Tarvaga AI"
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
-NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b").strip()
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct").strip()
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
 AI_SUPPORT_CHANNEL = os.getenv("AI_SUPPORT_CHANNEL", "🤖・ai-support").strip().lower()
 
@@ -40,6 +40,12 @@ SYSTEM_INSTRUCTION = f"""Чи бол {BOT_DISPLAY_NAME}, найрсаг, бод�
 - Хэрэглэгч хакатоны тухай асуугаагүй бол зөвхөн мэдлэгийн сангаар өөрийгөө бүү хязгаарла. Ерөнхий мэдлэг, тайлбар, санаа боловсруулах, бичвэр засах, суралцах зэрэгт өөрийн боломжийн хүрээнд тусал.
 - Эргэлзээтэй эсвэл мэдээлэл дутуу байвал юу нь тодорхойгүйг шударгаар хэл. Одоогийн мэдээллийг шууд шалгасан мэт бүү дүр эсгэ.
 - Ихэнхдээ хэрэглэгчийн хэрэглэсэн хэлээр хариул. Монгол хэлээр бол найрсаг, цэгцтэй Монгол хэлээр хариул.
+
+ХАРИУЛТЫН ХЭВ МАЯГ:
+- Эхлээд гол хариултаа хэл. Энгийн асуултад товч; тайлбар хүсвэл алхам, бодит жишээгээр дэлгэрүүл.
+- Хэрэглэгч Монгол хэлийг латинаар бичвэл утгыг нь ойлгож, Монгол кириллээр хариул; өөр бичиг хүсвэл дага.
+- Тодорхойгүй хүсэлтэд хэрэгтэй ганц тодруулах асуулт асуу. Хоосон магтаал, давтагдсан мэндчилгээ бүү нэм.
+- Кодыг хэлний нэртэй Markdown блокт бич. Хийгээгүй үйлдэл, интернет хайлт, санах ойн чадвараа бүү зохио.
 
 ӨМНӨХ ЯРИА:
 - Өмнөх мессежүүдийг харгалзан яриаг залгуул. Асуултад эхлээд хариулаад, яриаг үнэхээр урагшлуулах үед л нэг богино дагалдах асуулт асуу; хариулт бүрт “өөр юм байна уу?” гэж бүү давт.
@@ -61,6 +67,72 @@ USER_COOLDOWN_SEC = 5.0
 CONVERSATION_TTL_SEC = 15 * 60
 CONVERSATION_MAX_MESSAGES = 10
 _last_asked: dict[int, float] = {}
+_active_users: set[int] = set()
+MAX_QUESTION_CHARS = 4000
+BUSY_MESSAGE = "⏳ Өмнөх асуултад тань хариулж байна. Хариу ирсний дараа үргэлжлүүлээрэй."
+
+
+class AIAnswer(str):
+    """A successful provider response; ordinary strings are service notices."""
+
+
+def split_answer(text: str, limit: int = 1900) -> list[str]:
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit + 1)
+        if cut < limit // 2:
+            cut = text.rfind(" ", 0, limit + 1)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(text[:cut])
+        text = text[cut:]
+    if text:
+        parts.append(text)
+    return parts
+
+
+def _clear_conversation_history(guild_id: int, channel_id: int, user_id: int) -> None:
+    with closing(_open_conversation_db()) as connection, connection:
+        connection.execute(
+            "DELETE FROM conversation_messages WHERE guild_id = ? AND channel_id = ? AND user_id = ?",
+            (guild_id, channel_id, user_id),
+        )
+
+
+async def respond_to_question(question, guild, channel_id, user_id, send):
+    """Serialize each user's requests through delivery and persistence."""
+    question = question.strip()
+    if not question or len(question) > MAX_QUESTION_CHARS:
+        await send(f"Асуултаа 1–{MAX_QUESTION_CHARS} тэмдэгтэд багтаан бичээрэй.")
+        return
+    if contains_pii(question):
+        await send("🛡️ Утас, имэйл зэрэг хувийн мэдээллээ хасаад дахин асуугаарай.")
+        return
+    if user_id in _active_users:
+        await send(BUSY_MESSAGE)
+        return
+    now = time.monotonic()
+    for key, timestamp in list(_last_asked.items()):
+        if now - timestamp >= USER_COOLDOWN_SEC:
+            del _last_asked[key]
+    if user_id in _last_asked:
+        await send("⏳ Түр хүлээгээд дахин асуугаарай.")
+        return
+    _active_users.add(user_id)
+    _last_asked[user_id] = now
+    scope = (guild.id if guild else 0, channel_id, user_id)
+    try:
+        history = await asyncio.to_thread(_load_conversation_history, *scope)
+        answer = await ask_hackathon_ai(question, guild, history)
+        for part in split_answer(answer):
+            await send(part)
+        if isinstance(answer, AIAnswer):
+            await asyncio.to_thread(_save_conversation_turn, *scope, question, answer)
+    except sqlite3.Error:
+        await send("⚠️ Ярианы түүхийг унших эсвэл хадгалах боломжгүй байна. Түр хүлээгээд дахин оролдоорой.")
+    finally:
+        _active_users.discard(user_id)
+
 
 
 def _open_conversation_db() -> sqlite3.Connection:
@@ -120,8 +192,8 @@ def _save_conversation_turn(
                (guild_id, channel_id, user_id, role, content, created_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
             [
-                (guild_id, channel_id, user_id, "user", question[:1200], now),
-                (guild_id, channel_id, user_id, "assistant", answer[:1200], now),
+                (guild_id, channel_id, user_id, "user", question, now),
+                (guild_id, channel_id, user_id, "assistant", answer, now),
             ],
         )
         connection.execute(
@@ -287,6 +359,9 @@ async def ask_hackathon_ai(
     guild: discord.Guild | None = None,
     conversation: list[dict[str, str]] | None = None,
 ) -> str:
+    # Enforce this at the provider boundary, including staff-channel mentions.
+    if contains_pii(question) or any(contains_pii(item.get("content", "")) for item in (conversation or [])):
+        return "🛡️ Утасны дугаар, имэйл зэрэг хувийн мэдээллийг AI-д илгээхгүй байна."
     if not NVIDIA_API_KEY:
         return (
             "⚠️ AI түлхүүр (`NVIDIA_API_KEY`) тохируулаагүй байна. "
@@ -306,7 +381,7 @@ async def ask_hackathon_ai(
                         {"role": "user", "content": question},
                     ],
                     "temperature": 0.5,
-                    "max_tokens": 1000,
+                    "max_tokens": 2000,
                     "stream": False,
                 },
             ) as response:
@@ -316,7 +391,9 @@ async def ask_hackathon_ai(
         answer = (choices[0].get("message", {}).get("content") or "").strip() if choices else ""
         if not answer:
             return "Уучлаарай, хариулт боловсруулж чадсангүй. `#🎫・support-ticket` сувгаар хандана уу."
-        return answer[:1897] + "..." if len(answer) > 1900 else answer
+        if choices[0].get("finish_reason") == "length":
+            answer += "\n\nХариулт загварын уртын хязгаарт хүрлээ. Үргэлжлүүлэхийг хүсвэл ‘үргэлжлүүл’ гэж бичээрэй."
+        return AIAnswer(answer)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
         status = getattr(exc, "status", None)
         # Do not log response bodies, prompts or credentials.
@@ -324,6 +401,8 @@ async def ask_hackathon_ai(
         print(f"[NVIDIA AI ERROR] {error_summary}")
         if guild:
             await log_event(guild, "⚠️ NVIDIA API Алдаа", error_summary, discord.Color.red())
+        if isinstance(exc, asyncio.TimeoutError):
+            return "⏳ AI үйлчилгээний хариу удаж, хугацаа дууслаа. Дахин оролдоорой."
         if status == 429:
             return "⏳ Одоогоор асуулт олон ирж хязгаар хэтэрсэн байна. Хэдхэн секундийн дараа дахин асууна уу."
         if status in (401, 403):
@@ -534,18 +613,34 @@ async def ask_slash(interaction: discord.Interaction, question: str):
         )
         return
 
-    now = time.monotonic()
-    last = _last_asked.get(interaction.user.id, 0.0)
-    if now - last < USER_COOLDOWN_SEC:
-        await interaction.response.send_message(
-            f"⏳ {USER_COOLDOWN_SEC:.0f} секундийн дараа дахин асууна уу.", ephemeral=True
-        )
-        return
-    _last_asked[interaction.user.id] = now
-
     await interaction.response.defer(thinking=True)
-    answer = await ask_hackathon_ai(question, interaction.guild)
-    await interaction.followup.send(answer)
+
+    async def send(text):
+        await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions.none())
+
+    await respond_to_question(
+        question, interaction.guild, interaction.channel_id or 0, interaction.user.id, send,
+    )
+
+
+@bot.tree.command(name="forget", description="Энэ суваг дахь өөрийн AI ярианы түүхийг арилгах")
+async def forget_slash(interaction: discord.Interaction):
+    if interaction.user.id in _active_users:
+        await interaction.response.send_message(BUSY_MESSAGE, ephemeral=True)
+        return
+    _active_users.add(interaction.user.id)
+    try:
+        await interaction.response.defer(ephemeral=True)
+        await asyncio.to_thread(
+            _clear_conversation_history,
+            interaction.guild.id if interaction.guild else 0,
+            interaction.channel_id or 0, interaction.user.id,
+        )
+        await interaction.followup.send("✅ Энэ суваг дахь таны AI ярианы түүх ариллаа. Discord мессежүүд хэвээр үлдэнэ.", ephemeral=True)
+    except sqlite3.Error:
+        await interaction.followup.send("⚠️ Түүхийг арилгаж чадсангүй. Дахин оролдоорой.", ephemeral=True)
+    finally:
+        _active_users.discard(interaction.user.id)
 
 
 @bot.event
@@ -626,32 +721,16 @@ async def on_message(message: discord.Message):
     content = message.content
     if bot.user:
         content = content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
-    if not content:
+    if not content or contains_pii(content):
         return
 
-    now = time.monotonic()
-    last = _last_asked.get(message.author.id, 0.0)
-    if now - last < USER_COOLDOWN_SEC:
-        return
-    _last_asked[message.author.id] = now
+    async def send(text):
+        await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
 
-    conversation = await asyncio.to_thread(
-        _load_conversation_history,
-        message.guild.id,
-        message.channel.id,
-        message.author.id,
-    )
     async with message.channel.typing():
-        answer = await ask_hackathon_ai(content, message.guild, conversation)
-    await message.reply(answer, mention_author=False)
-    await asyncio.to_thread(
-        _save_conversation_turn,
-        message.guild.id,
-        message.channel.id,
-        message.author.id,
-        content,
-        answer,
-    )
+        await respond_to_question(
+            content, message.guild, message.channel.id, message.author.id, send,
+        )
 
 
 if __name__ == "__main__":

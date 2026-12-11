@@ -54,8 +54,23 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
             self.payload = payload
             self.assertIn('support-ticket', await bot.ask_hackathon_ai('test'))
 
-    async def test_long_answer_fits_discord(self):
+    async def test_long_answer_is_preserved(self):
         self.payload['choices'][0]['message']['content'] = 'a' * 2200
         answer = await bot.ask_hackathon_ai('test')
-        self.assertEqual(len(answer), 1900)
-        self.assertTrue(answer.endswith('...'))
+        self.assertEqual(len(answer), 2200)
+        self.assertIsInstance(answer, bot.AIAnswer)
+
+    async def test_private_information_never_reaches_provider(self):
+        for question, history in [
+            ('Email me at person@example.com', None),
+            ('Call 99112233', None),
+            ('continue', [{'role': 'user', 'content': 'person@example.com'}]),
+        ]:
+            self.assertIn('🛡️', await bot.ask_hackathon_ai(question, conversation=history))
+            self.assertIsNone(self.request)
+
+    async def test_conversation_is_sent_before_current_question(self):
+        history = [{'role': 'user', 'content': 'hello'}, {'role': 'assistant', 'content': 'hi'}]
+        await bot.ask_hackathon_ai('continue', conversation=history)
+        self.assertEqual(self.request['messages'][1:-1], history)
+        self.assertEqual(self.request['messages'][-1], {'role': 'user', 'content': 'continue'})
