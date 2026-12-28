@@ -62,7 +62,9 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('support-ticket', await bot.ask_hackathon_ai('test'))
 
     async def test_long_answer_is_preserved(self):
-        self.payload['choices'][0]['message']['content'] = 'a' * 2200
+        # Cyrillic, not Latin: a long answer that happens to be one repeated
+        # character shouldn't be mistaken for script drift or a repeated phrase.
+        self.payload['choices'][0]['message']['content'] = 'ба' * 1100
         answer = await bot.ask_hackathon_ai('test')
         self.assertEqual(len(answer), 2200)
         self.assertIsInstance(answer, bot.AIAnswer)
@@ -99,6 +101,16 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('support-ticket', answer)
         self.assertEqual(self.call_count, 2)
 
+    async def test_script_drift_is_retried_and_recovers(self):
+        drifted = 'yamar n zaamar yamar n zov? yamar n ve? yamar n baina?'
+        self.payloads = [
+            {'choices': [{'message': {'content': drifted}, 'finish_reason': 'stop'}]},
+            {'choices': [{'message': {'content': 'Тийм, за. Хэрхэн туслах вэ?'}, 'finish_reason': 'stop'}]},
+        ]
+        answer = await bot.ask_hackathon_ai('test')
+        self.assertEqual(answer, 'Тийм, за. Хэрхэн туслах вэ?')
+        self.assertEqual(self.call_count, 2)
+
 
 class RepetitionTrimTests(unittest.TestCase):
     def test_preserves_normal_text(self):
@@ -122,3 +134,31 @@ class RepetitionTrimTests(unittest.TestCase):
     def test_markdown_bullets_are_not_false_positives(self):
         text = '\n'.join(f'- Зүйл {i}: энгийн тайлбар үргэлжлүүлэн бичив.' for i in range(10))
         self.assertEqual(bot._trim_degenerate_repetition(text), text)
+
+
+class ScriptDriftTests(unittest.TestCase):
+    def test_preserves_normal_mongolian_text(self):
+        text = 'Энэ бол энгийн, зөв хариулт юм. Монгол хэлээр бичигдсэн.'
+        self.assertEqual(bot._trim_script_drift(text), text)
+
+    def test_known_brand_and_track_names_are_not_false_positives(self):
+        for text in [
+            'Чиглэл: Digital & AI / Invention & Engineering / Open Innovation байна.',
+            'Та Tarvaga AI-аас хакатоны талаар асууж болно.',
+            'Хакатон (hackathon) гэдэг нь код бичих, програмчлал гэсэн үгнээс гаралтай.',
+        ]:
+            self.assertEqual(bot._trim_script_drift(text), text)
+
+    def test_cuts_before_romanized_mongolian_drift(self):
+        text = (
+            'За, өөрийгөө ашиглаж болно. Хэрэв хакатоны талаарх асуулт байвал '
+            'tarvaga.ai-geer yamar n uu? yamar n zaamar yamar n zov? '
+            'tarvaga.ai-geer yamar n uu? yamar n zaamar yavar?'
+        )
+        trimmed = bot._trim_script_drift(text)
+        self.assertTrue(text.startswith(trimmed))
+        self.assertNotIn('zaamar yamar n zov', trimmed)
+
+    def test_returns_empty_when_drift_starts_immediately(self):
+        text = 'yamar n zaamar yamar n zov? yamar n ve? yamar n baina?'
+        self.assertEqual(bot._trim_script_drift(text), '')

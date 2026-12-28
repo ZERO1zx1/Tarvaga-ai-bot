@@ -354,6 +354,46 @@ class TicketOpenView(discord.ui.View):
         )
 
 
+_ASCII_WORD_RE = re.compile(r"[A-Za-z]+")
+_SCRIPT_LETTER_RE = re.compile(r"[A-Za-z\u0400-\u04FF]")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?\n])\s+")
+
+# ASCII words that legitimately belong in a Mongolian answer because they're
+# already in our own prompt (brand/track names, e.g. "Tarvaga AI", "Digital &
+# AI") - not a sign of script drift.
+_KNOWN_ASCII_TERMS = {w.lower() for w in _ASCII_WORD_RE.findall(SYSTEM_INSTRUCTION)} | {
+    BOT_DISPLAY_NAME.lower(),
+    "ai",
+}
+
+
+def _is_script_drift(sentence: str, threshold: float = 0.8, min_letters: int = 16) -> bool:
+    """True when a chunk of text has drifted into mostly-Latin "romanized
+    Mongolian" (e.g. 'yamar n uu? yamar n zaamar...') instead of the expected
+    Cyrillic - a looser, differently-shaped degeneration than exact-phrase
+    looping, seen on the same reasoning models. Known ASCII terms already in
+    our own prompt don't count against it."""
+    letters = _SCRIPT_LETTER_RE.findall(sentence)
+    if len(letters) < min_letters:
+        return False
+    words = _ASCII_WORD_RE.findall(sentence)
+    known_letters = sum(len(w) for w in words if w.lower() in _KNOWN_ASCII_TERMS)
+    latin_letters = sum(1 for c in letters if c.isascii()) - known_letters
+    denom = len(letters) - known_letters
+    return denom >= min_letters and latin_letters / denom >= threshold
+
+
+def _trim_script_drift(text: str) -> str:
+    """Cut the text right before a sentence that has drifted into mostly-Latin
+    romanized Mongolian."""
+    kept = []
+    for sentence in _SENTENCE_SPLIT_RE.split(text):
+        if _is_script_drift(sentence):
+            break
+        kept.append(sentence)
+    return " ".join(kept).strip()
+
+
 def _trim_degenerate_repetition(text: str) -> str:
     """Some NVIDIA reasoning models occasionally collapse into looping a short
     phrase (3-6 words) until max_tokens is hit, instead of a real answer.
@@ -415,7 +455,10 @@ def _extract_answer(data: dict) -> tuple[str, str | None]:
     if not choices:
         return "", None
     raw = (choices[0].get("message", {}).get("content") or "").strip()
-    return _trim_degenerate_repetition(raw), choices[0].get("finish_reason")
+    cleaned = _trim_degenerate_repetition(raw)
+    if cleaned:
+        cleaned = _trim_script_drift(cleaned)
+    return cleaned, choices[0].get("finish_reason")
 
 
 async def ask_hackathon_ai(
