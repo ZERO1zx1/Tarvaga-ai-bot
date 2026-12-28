@@ -34,9 +34,15 @@
 
 [NVIDIA API Catalog](https://build.nvidia.com/)-оос API key үүсгэж `.env` файлын
 `NVIDIA_API_KEY=` мөрөнд оруулна. Gemini key ажиллахгүй. Key-гээ чатад бүү нийтлээрэй.
-Default model: `meta/llama-3.1-8b-instruct`; өөр model ашиглах бол `NVIDIA_MODEL`-д
-NVIDIA Catalog дахь model ID-г бичнэ.
-[Албан ёсны Chat Completions API](https://docs.api.nvidia.com/nim/reference/meta-llama-3_1-8b-infer)
+Default model: `nvidia/nemotron-3.5-super-vl-120b-a12b`; өөр model ашиглах бол
+`NVIDIA_MODEL`-д NVIDIA Catalog дахь **одоо идэвхтэй** model ID-г бичнэ — Catalog
+загваруудыг тогтмол "end of life" болгодог тул хуучин ID (жишээ нь
+`meta/llama-3.1-8b-instruct`, `nvidia/nemotron-3-ultra-550b-a55b`) алдаа өгч эхэлбэл
+[build.nvidia.com](https://build.nvidia.com/) дээрх идэвхтэй жагсаалтаас шинэ ID сонгоорой.
+NVIDIA-ийн "reasoning" загварууд (nemotron-3.5 цуврал гэх мэт) `chat_template_kwargs:
+{"thinking": false}` параметргүйгээр удаан бодож, заримдаа хоосон хариу өгдөг тул
+bot.py энэ параметрийг үргэлж дамжуулдаг.
+[Албан ёсны Chat Completions API](https://docs.api.nvidia.com/nim/reference/)
 ашиглана. Бот ердийн асуултад ерөнхий мэдлэгээр хариулж, хакатоны асуултад л мэдлэгийн сангийн баталгаатай мэдээллийг ашиглана. AI ярианы сүүлийн 10 мессежийг `bot_conversations.sqlite3` SQLite файлд төхөөрөмж дээр хадгалж, 15 минут өнгөрсөн мөрүүдийг дараагийн цэвэрлэгээгээр устгана; энэ файл `.gitignore`-д орсон. Албан сайтын шинэчлэлийг хэрэглэгчид зааж өгнө; сайт руу автоматаар хүсэлт явуулдаггүй.
 
 Ботыг дахин асаагаад `/setup-server` ажиллуулахад өмнөх нэртэй category, text,

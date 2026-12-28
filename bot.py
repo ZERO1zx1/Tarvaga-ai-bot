@@ -26,7 +26,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 BOT_DISPLAY_NAME = "Tarvaga AI"
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
-NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-3.1-8b-instruct").strip()
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
 AI_SUPPORT_CHANNEL = os.getenv("AI_SUPPORT_CHANNEL", "🤖・ai-support").strip().lower()
 
@@ -383,6 +383,9 @@ async def ask_hackathon_ai(
                     "temperature": 0.5,
                     "max_tokens": 2000,
                     "stream": False,
+                    # Reasoning models (e.g. the nemotron-3.5 family) otherwise spend the
+                    # token budget on hidden "thinking" and can leave message.content empty.
+                    "chat_template_kwargs": {"thinking": False},
                 },
             ) as response:
                 response.raise_for_status()
