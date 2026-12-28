@@ -354,6 +354,70 @@ class TicketOpenView(discord.ui.View):
         )
 
 
+def _trim_degenerate_repetition(text: str) -> str:
+    """Some NVIDIA reasoning models occasionally collapse into looping a short
+    phrase (3-6 words) until max_tokens is hit, instead of a real answer.
+    Cut the text right before the loop starts. Returns '' if nothing
+    substantial survives (the model degenerated almost immediately), which
+    signals the caller to retry."""
+    words = text.split()
+    cut_at = None
+    for n in (3, 4, 5, 6):
+        limit = len(words) - n * 4
+        i = 0
+        while i < limit:
+            gram = words[i : i + n]
+            j = i + n
+            repeats = 1
+            while words[j : j + n] == gram:
+                repeats += 1
+                j += n
+            if repeats >= 4:
+                cut_at = i if cut_at is None else min(cut_at, i)
+                break
+            i += 1
+    if cut_at is None:
+        return text
+    trimmed = " ".join(words[:cut_at]).rstrip(" ,;:-–—")
+    return trimmed if len(trimmed) >= 80 else ""
+
+
+async def _post_nvidia(question: str, conversation: list[dict[str, str]] | None) -> dict:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        async with session.post(
+            f"{NVIDIA_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {NVIDIA_API_KEY}"},
+            json={
+                "model": NVIDIA_MODEL,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_INSTRUCTION},
+                    *(conversation or []),
+                    {"role": "user", "content": question},
+                ],
+                "temperature": 0.5,
+                "max_tokens": 2000,
+                "stream": False,
+                # Reasoning models (e.g. the nemotron-3.5 family) otherwise spend the
+                # token budget on hidden "thinking" and can leave message.content empty.
+                "chat_template_kwargs": {"thinking": False},
+                # Mitigates the same models occasionally looping on a repeated phrase
+                # instead of a real answer; _trim_degenerate_repetition is the backstop.
+                "frequency_penalty": 0.3,
+                "presence_penalty": 0.15,
+            },
+        ) as response:
+            response.raise_for_status()
+            return await response.json()
+
+
+def _extract_answer(data: dict) -> tuple[str, str | None]:
+    choices = data.get("choices") or []
+    if not choices:
+        return "", None
+    raw = (choices[0].get("message", {}).get("content") or "").strip()
+    return _trim_degenerate_repetition(raw), choices[0].get("finish_reason")
+
+
 async def ask_hackathon_ai(
     question: str,
     guild: discord.Guild | None = None,
@@ -369,32 +433,17 @@ async def ask_hackathon_ai(
         )
 
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-            async with session.post(
-                f"{NVIDIA_BASE_URL}/chat/completions",
-                headers={"Authorization": f"Bearer {NVIDIA_API_KEY}"},
-                json={
-                    "model": NVIDIA_MODEL,
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_INSTRUCTION},
-                        *(conversation or []),
-                        {"role": "user", "content": question},
-                    ],
-                    "temperature": 0.5,
-                    "max_tokens": 2000,
-                    "stream": False,
-                    # Reasoning models (e.g. the nemotron-3.5 family) otherwise spend the
-                    # token budget on hidden "thinking" and can leave message.content empty.
-                    "chat_template_kwargs": {"thinking": False},
-                },
-            ) as response:
-                response.raise_for_status()
-                data = await response.json()
-        choices = data.get("choices") or []
-        answer = (choices[0].get("message", {}).get("content") or "").strip() if choices else ""
+        data = await _post_nvidia(question, conversation)
+        answer, finish_reason = _extract_answer(data)
+        if not answer:
+            # Empty/malformed response, or the model looped on a repeated phrase
+            # almost immediately: retry once with a fresh (stochastic) sample
+            # before giving up.
+            data = await _post_nvidia(question, conversation)
+            answer, finish_reason = _extract_answer(data)
         if not answer:
             return "Уучлаарай, хариулт боловсруулж чадсангүй. `#🎫・support-ticket` сувгаар хандана уу."
-        if choices[0].get("finish_reason") == "length":
+        if finish_reason == "length":
             answer += "\n\nХариулт загварын уртын хязгаарт хүрлээ. Үргэлжлүүлэхийг хүсвэл ‘үргэлжлүүл’ гэж бичээрэй."
         return AIAnswer(answer)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:

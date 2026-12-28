@@ -9,12 +9,19 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.status = 200
         self.payload = {"choices": [{"message": {"content": "Сайн байна уу!"}}]}
+        self.payloads = None  # optional per-call sequence, for retry tests
         self.request = None
+        self.call_count = 0
 
         async def handler(request):
+            self.call_count += 1
             self.request = await request.json()
             self.authorization = request.headers.get("Authorization")
-            return web.json_response(self.payload, status=self.status)
+            if self.payloads:
+                payload = self.payloads[min(self.call_count - 1, len(self.payloads) - 1)]
+            else:
+                payload = self.payload
+            return web.json_response(payload, status=self.status)
 
         app = web.Application()
         app.router.add_post('/chat/completions', handler)
@@ -74,3 +81,44 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         await bot.ask_hackathon_ai('continue', conversation=history)
         self.assertEqual(self.request['messages'][1:-1], history)
         self.assertEqual(self.request['messages'][-1], {'role': 'user', 'content': 'continue'})
+
+    async def test_degenerate_repetition_is_retried_and_recovers(self):
+        looped = ('хэтэрч бүтээлчээр ажиллаж ' * 30).strip()
+        self.payloads = [
+            {'choices': [{'message': {'content': looped}, 'finish_reason': 'length'}]},
+            {'choices': [{'message': {'content': 'Зөв, бодитой хариулт.'}, 'finish_reason': 'stop'}]},
+        ]
+        answer = await bot.ask_hackathon_ai('test')
+        self.assertEqual(answer, 'Зөв, бодитой хариулт.')
+        self.assertIsInstance(answer, bot.AIAnswer)
+        self.assertEqual(self.call_count, 2)
+
+    async def test_degenerate_repetition_on_retry_falls_back(self):
+        self.payloads = [{'choices': [{'message': {'content': ('нэг хоёр гурав ' * 30).strip()}}]}]
+        answer = await bot.ask_hackathon_ai('test')
+        self.assertIn('support-ticket', answer)
+        self.assertEqual(self.call_count, 2)
+
+
+class RepetitionTrimTests(unittest.TestCase):
+    def test_preserves_normal_text(self):
+        text = 'Энэ бол энгийн, давтагдаагүй хариулт юм. Монгол хэлээр бичигдсэн.'
+        self.assertEqual(bot._trim_degenerate_repetition(text), text)
+
+    def test_cuts_before_a_looping_phrase(self):
+        text = 'Эхлэл хэсэг зөв бичигдсэн байна. ' + ('хэтэрч бүтээлчээр ажиллаж ' * 20)
+        trimmed = bot._trim_degenerate_repetition(text)
+        self.assertTrue(text.startswith(trimmed))
+        self.assertNotIn('хэтэрч бүтээлчээр ажиллаж хэтэрч бүтээлчээр ажиллаж', trimmed)
+
+    def test_returns_empty_when_loop_starts_immediately(self):
+        text = ('нэг хоёр гурав ' * 30).strip()
+        self.assertEqual(bot._trim_degenerate_repetition(text), '')
+
+    def test_short_text_is_never_trimmed(self):
+        text = 'Богино хариулт.'
+        self.assertEqual(bot._trim_degenerate_repetition(text), text)
+
+    def test_markdown_bullets_are_not_false_positives(self):
+        text = '\n'.join(f'- Зүйл {i}: энгийн тайлбар үргэлжлүүлэн бичив.' for i in range(10))
+        self.assertEqual(bot._trim_degenerate_repetition(text), text)
