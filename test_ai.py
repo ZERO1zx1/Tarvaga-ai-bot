@@ -4,6 +4,23 @@ from unittest.mock import patch
 from aiohttp import web
 import bot
 
+LIST_REPLY = 'Хакатоны алхам:\n\n- Багаа бүрдүүлнэ.\n- Санаагаа сонгоно.\n- Төслөө танилцуулна.\n\nАсуулт байна уу?'
+CODE_REPLY = 'Python дээр ингэж бичнэ:\n\n```python\nimport requests\n\nprint(requests.get(url, timeout=10).json())\n```\n\nТуршаад үзээрэй.'
+ENGLISH_REPLY = 'You can register on the website and join solo.\n\nTeams have up to four people, so you can also find teammates later.'
+# The reply a user actually received on Discord.
+DRIFTED_REPLY = (
+    'За, өөрийгөө ашиглаж болно. Хэрэв хакатоны талаарх асуулт байвал '
+    'tarvaga.ai-geer yamar n uu? yamar n zaamar yamar n zov? '
+    'tarvaga.ai-geer yamar n uu? yamar n zaamar yavar?\n\n'
+    'Tarvaga AI — Mongol heltei AI tuslagch bna. Haraa asuult bichne uu?'
+)
+LOOP = 'хэтэрч, бүтээлчээр ажиллаж, ' * 30
+LONG_START = 'Хакатон гэдэг нь програмчлал, дизайн, инженерийн салбарт ажилладаг хүмүүс цугладаг арга хэмжээ бөгөөд'
+
+
+def reply(content, finish_reason='stop'):
+    return {'choices': [{'message': {'content': content}, 'finish_reason': finish_reason}]}
+
 
 class NvidiaTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -84,81 +101,63 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request['messages'][1:-1], history)
         self.assertEqual(self.request['messages'][-1], {'role': 'user', 'content': 'continue'})
 
-    async def test_degenerate_repetition_is_retried_and_recovers(self):
-        looped = ('хэтэрч бүтээлчээр ажиллаж ' * 30).strip()
-        self.payloads = [
-            {'choices': [{'message': {'content': looped}, 'finish_reason': 'length'}]},
-            {'choices': [{'message': {'content': 'Зөв, бодитой хариулт.'}, 'finish_reason': 'stop'}]},
-        ]
-        answer = await bot.ask_hackathon_ai('test')
-        self.assertEqual(answer, 'Зөв, бодитой хариулт.')
-        self.assertIsInstance(answer, bot.AIAnswer)
-        self.assertEqual(self.call_count, 2)
+    async def test_clean_reply_is_sent_unchanged_without_retry(self):
+        for text in (LIST_REPLY, CODE_REPLY, ENGLISH_REPLY):
+            self.call_count = 0
+            self.payload = reply(text)
+            answer = await bot.ask_hackathon_ai('test')
+            self.assertEqual(answer, text)
+            self.assertIsInstance(answer, bot.AIAnswer)
+            self.assertEqual(self.call_count, 1)
 
-    async def test_degenerate_repetition_on_retry_falls_back(self):
-        self.payloads = [{'choices': [{'message': {'content': ('нэг хоёр гурав ' * 30).strip()}}]}]
-        answer = await bot.ask_hackathon_ai('test')
-        self.assertIn('support-ticket', answer)
-        self.assertEqual(self.call_count, 2)
+    async def test_looping_or_drifted_reply_is_asked_again(self):
+        for bad in (LOOP, f'{LONG_START} {LOOP}', DRIFTED_REPLY):
+            self.call_count = 0
+            self.payloads = [reply(bad, 'length'), reply(LIST_REPLY)]
+            self.assertEqual(await bot.ask_hackathon_ai('test'), LIST_REPLY)
+            self.assertEqual(self.call_count, 2)
 
-    async def test_script_drift_is_retried_and_recovers(self):
-        drifted = 'yamar n zaamar yamar n zov? yamar n ve? yamar n baina?'
-        self.payloads = [
-            {'choices': [{'message': {'content': drifted}, 'finish_reason': 'stop'}]},
-            {'choices': [{'message': {'content': 'Тийм, за. Хэрхэн туслах вэ?'}, 'finish_reason': 'stop'}]},
-        ]
-        answer = await bot.ask_hackathon_ai('test')
-        self.assertEqual(answer, 'Тийм, за. Хэрхэн туслах вэ?')
-        self.assertEqual(self.call_count, 2)
+    async def test_falls_back_when_every_attempt_loops(self):
+        self.payload = reply(LOOP)
+        self.assertIn('support-ticket', await bot.ask_hackathon_ai('test'))
+        self.assertEqual(self.call_count, 3)
+
+    async def test_latin_reply_is_still_sent_when_every_attempt_looks_drifted(self):
+        self.payload = reply(DRIFTED_REPLY)
+        self.assertEqual(await bot.ask_hackathon_ai('latinaar bich'), DRIFTED_REPLY)
 
 
 class RepetitionTrimTests(unittest.TestCase):
-    def test_preserves_normal_text(self):
-        text = 'Энэ бол энгийн, давтагдаагүй хариулт юм. Монгол хэлээр бичигдсэн.'
-        self.assertEqual(bot._trim_degenerate_repetition(text), text)
+    def test_normal_replies_are_returned_byte_for_byte(self):
+        bullets = '\n'.join(f'- Зүйл {i}: энгийн тайлбар.' for i in range(10))
+        for text in ('Богино хариулт.', LIST_REPLY, CODE_REPLY, ENGLISH_REPLY, bullets):
+            self.assertEqual(bot._trim_degenerate_repetition(text), text)
 
-    def test_cuts_before_a_looping_phrase(self):
-        text = 'Эхлэл хэсэг зөв бичигдсэн байна. ' + ('хэтэрч бүтээлчээр ажиллаж ' * 20)
-        trimmed = bot._trim_degenerate_repetition(text)
-        self.assertTrue(text.startswith(trimmed))
-        self.assertNotIn('хэтэрч бүтээлчээр ажиллаж хэтэрч бүтээлчээр ажиллаж', trimmed)
+    def test_cuts_before_loop_and_keeps_line_breaks(self):
+        start = LONG_START + ':\n\n- Нэгдүгээр зүйл.\n- Хоёрдугаар зүйл.'
+        self.assertEqual(bot._trim_degenerate_repetition(f'{start}\n\n{LOOP}'), start)
 
     def test_returns_empty_when_loop_starts_immediately(self):
-        text = ('нэг хоёр гурав ' * 30).strip()
-        self.assertEqual(bot._trim_degenerate_repetition(text), '')
-
-    def test_short_text_is_never_trimmed(self):
-        text = 'Богино хариулт.'
-        self.assertEqual(bot._trim_degenerate_repetition(text), text)
-
-    def test_markdown_bullets_are_not_false_positives(self):
-        text = '\n'.join(f'- Зүйл {i}: энгийн тайлбар үргэлжлүүлэн бичив.' for i in range(10))
-        self.assertEqual(bot._trim_degenerate_repetition(text), text)
+        self.assertEqual(bot._trim_degenerate_repetition(LOOP), '')
 
 
 class ScriptDriftTests(unittest.TestCase):
-    def test_preserves_normal_mongolian_text(self):
-        text = 'Энэ бол энгийн, зөв хариулт юм. Монгол хэлээр бичигдсэн.'
-        self.assertEqual(bot._trim_script_drift(text), text)
+    def test_detects_the_reported_reply(self):
+        self.assertTrue(bot._has_script_drift(DRIFTED_REPLY))
 
-    def test_known_brand_and_track_names_are_not_false_positives(self):
+    def test_ignores_mongolian_english_code_and_names(self):
         for text in [
+            LIST_REPLY,
+            CODE_REPLY,
+            ENGLISH_REPLY,
+            'You can choose from three tracks:\n\n'
+            '1. **Digital & AI** — software, web, data, AI-based solutions  \n'
+            '2. **Invention & Engineering** — robotics, hardware, physical prototypes  \n'
+            '3. **Open Innovation** — education, society, environment, everyday problems  \n\n'
+            '**No, coding is not required.** The main requirement is to present the problem clearly.',
             'Чиглэл: Digital & AI / Invention & Engineering / Open Innovation байна.',
             'Та Tarvaga AI-аас хакатоны талаар асууж болно.',
-            'Хакатон (hackathon) гэдэг нь код бичих, програмчлал гэсэн үгнээс гаралтай.',
+            'Бүртгүүлэх холбоос:\n\nhttps://example.com/hackathon/register/team',
+            'Санал болгох технологи:\n- Frontend: React, TypeScript, Tailwind CSS\n- Backend: FastAPI, PostgreSQL',
         ]:
-            self.assertEqual(bot._trim_script_drift(text), text)
-
-    def test_cuts_before_romanized_mongolian_drift(self):
-        text = (
-            'За, өөрийгөө ашиглаж болно. Хэрэв хакатоны талаарх асуулт байвал '
-            'tarvaga.ai-geer yamar n uu? yamar n zaamar yamar n zov? '
-            'tarvaga.ai-geer yamar n uu? yamar n zaamar yavar?'
-        )
-        trimmed = bot._trim_script_drift(text)
-        self.assertTrue(text.startswith(trimmed))
-        self.assertNotIn('zaamar yamar n zov', trimmed)
-
-    def test_returns_empty_when_drift_starts_immediately(self):
-        text = 'yamar n zaamar yamar n zov? yamar n ve? yamar n baina?'
-        self.assertEqual(bot._trim_script_drift(text), '')
+            self.assertFalse(bot._has_script_drift(text), text)

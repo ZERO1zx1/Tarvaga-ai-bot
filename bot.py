@@ -354,71 +354,52 @@ class TicketOpenView(discord.ui.View):
         )
 
 
+_MAX_AI_ATTEMPTS = 3
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]+")
 _SCRIPT_LETTER_RE = re.compile(r"[A-Za-z\u0400-\u04FF]")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?\n])\s+")
+_CODE_OR_URL_RE = re.compile(r"```.*?(?:```|$)|`[^`\n]*`|https?://\S+", re.DOTALL)
+_ENGLISH_WORD_RE = re.compile(
+    r"\b(?:the|is|are|to|of|and|for|with|you|your|it|this|that|can|from|will)\b", re.IGNORECASE
+)
 
-# ASCII words that legitimately belong in a Mongolian answer because they're
-# already in our own prompt (brand/track names, e.g. "Tarvaga AI", "Digital &
-# AI") - not a sign of script drift.
+# Latin words that belong in a Mongolian answer because our own prompt uses them.
 _KNOWN_ASCII_TERMS = {w.lower() for w in _ASCII_WORD_RE.findall(SYSTEM_INSTRUCTION)} | {
     BOT_DISPLAY_NAME.lower(),
     "ai",
 }
 
 
-def _is_script_drift(sentence: str, threshold: float = 0.8, min_letters: int = 16) -> bool:
-    """True when a chunk of text has drifted into mostly-Latin "romanized
-    Mongolian" (e.g. 'yamar n uu? yamar n zaamar...') instead of the expected
-    Cyrillic - a looser, differently-shaped degeneration than exact-phrase
-    looping, seen on the same reasoning models. Known ASCII terms already in
-    our own prompt don't count against it."""
-    letters = _SCRIPT_LETTER_RE.findall(sentence)
-    if len(letters) < min_letters:
+def _has_script_drift(text: str) -> bool:
+    """True if a sentence outside code is romanized Mongolian rather than Cyrillic or English."""
+    prose = _CODE_OR_URL_RE.sub(" ", text)
+    if len({w.lower() for w in _ENGLISH_WORD_RE.findall(prose)}) >= 3:
         return False
-    words = _ASCII_WORD_RE.findall(sentence)
-    known_letters = sum(len(w) for w in words if w.lower() in _KNOWN_ASCII_TERMS)
-    latin_letters = sum(1 for c in letters if c.isascii()) - known_letters
-    denom = len(letters) - known_letters
-    return denom >= min_letters and latin_letters / denom >= threshold
-
-
-def _trim_script_drift(text: str) -> str:
-    """Cut the text right before a sentence that has drifted into mostly-Latin
-    romanized Mongolian."""
-    kept = []
-    for sentence in _SENTENCE_SPLIT_RE.split(text):
-        if _is_script_drift(sentence):
-            break
-        kept.append(sentence)
-    return " ".join(kept).strip()
+    for sentence in _SENTENCE_SPLIT_RE.split(prose):
+        if _ENGLISH_WORD_RE.search(sentence):
+            continue
+        letters = _SCRIPT_LETTER_RE.findall(sentence)
+        known = sum(len(w) for w in _ASCII_WORD_RE.findall(sentence) if w.lower() in _KNOWN_ASCII_TERMS)
+        latin = sum(c.isascii() for c in letters) - known
+        total = len(letters) - known
+        if total >= 16 and latin / total >= 0.8:
+            return True
+    return False
 
 
 def _trim_degenerate_repetition(text: str) -> str:
-    """Some NVIDIA reasoning models occasionally collapse into looping a short
-    phrase (3-6 words) until max_tokens is hit, instead of a real answer.
-    Cut the text right before the loop starts. Returns '' if nothing
-    substantial survives (the model degenerated almost immediately), which
-    signals the caller to retry."""
-    words = text.split()
-    cut_at = None
-    for n in (3, 4, 5, 6):
-        limit = len(words) - n * 4
-        i = 0
-        while i < limit:
-            gram = words[i : i + n]
-            j = i + n
-            repeats = 1
-            while words[j : j + n] == gram:
-                repeats += 1
-                j += n
-            if repeats >= 4:
-                cut_at = i if cut_at is None else min(cut_at, i)
-                break
-            i += 1
-    if cut_at is None:
+    """Cut text where a 3-12 word phrase starts looping; '' if under 80 chars survive."""
+    spans = [m.span() for m in re.finditer(r"\S+", text)]
+    words = [text[start:end] for start, end in spans]
+    loops = [
+        i
+        for n in range(3, 13)
+        for i in range(len(words) - 4 * n + 1)
+        if words[i : i + n] * 4 == words[i : i + 4 * n]
+    ]
+    if not loops:
         return text
-    trimmed = " ".join(words[:cut_at]).rstrip(" ,;:-–—")
+    trimmed = text[: spans[min(loops)][0]].rstrip(" \n,;:-–—")
     return trimmed if len(trimmed) >= 80 else ""
 
 
@@ -437,11 +418,9 @@ async def _post_nvidia(question: str, conversation: list[dict[str, str]] | None)
                 "temperature": 0.5,
                 "max_tokens": 2000,
                 "stream": False,
-                # Reasoning models (e.g. the nemotron-3.5 family) otherwise spend the
-                # token budget on hidden "thinking" and can leave message.content empty.
+                # Hidden reasoning can otherwise use up max_tokens and leave message.content empty.
                 "chat_template_kwargs": {"thinking": False},
-                # Mitigates the same models occasionally looping on a repeated phrase
-                # instead of a real answer; _trim_degenerate_repetition is the backstop.
+                # Lowers how often the model loops; _trim_degenerate_repetition catches the rest.
                 "frequency_penalty": 0.3,
                 "presence_penalty": 0.15,
             },
@@ -454,11 +433,7 @@ def _extract_answer(data: dict) -> tuple[str, str | None]:
     choices = data.get("choices") or []
     if not choices:
         return "", None
-    raw = (choices[0].get("message", {}).get("content") or "").strip()
-    cleaned = _trim_degenerate_repetition(raw)
-    if cleaned:
-        cleaned = _trim_script_drift(cleaned)
-    return cleaned, choices[0].get("finish_reason")
+    return (choices[0].get("message", {}).get("content") or "").strip(), choices[0].get("finish_reason")
 
 
 async def ask_hackathon_ai(
@@ -476,14 +451,16 @@ async def ask_hackathon_ai(
         )
 
     try:
-        data = await _post_nvidia(question, conversation)
-        answer, finish_reason = _extract_answer(data)
-        if not answer:
-            # Empty/malformed response, or the model looped on a repeated phrase
-            # almost immediately: retry once with a fresh (stochastic) sample
-            # before giving up.
-            data = await _post_nvidia(question, conversation)
-            answer, finish_reason = _extract_answer(data)
+        answer, finish_reason = "", None
+        for _ in range(_MAX_AI_ATTEMPTS):
+            raw, raw_finish = _extract_answer(await _post_nvidia(question, conversation))
+            usable = _trim_degenerate_repetition(raw)
+            if usable and usable == raw and not _has_script_drift(raw):
+                answer, finish_reason = raw, raw_finish
+                break
+            # Kept only as a last resort in case every attempt goes wrong.
+            if len(usable) > len(answer):
+                answer, finish_reason = usable, raw_finish
         if not answer:
             return "Уучлаарай, хариулт боловсруулж чадсангүй. `#🎫・support-ticket` сувгаар хандана уу."
         if finish_reason == "length":
