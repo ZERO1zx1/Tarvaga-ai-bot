@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from server_blueprint import LEGACY_NAMES, ROLE_SPECS, provision_server
+from src.server_blueprint import LEGACY_NAMES, ROLE_SPECS, provision_server
 
 
 class Channel:

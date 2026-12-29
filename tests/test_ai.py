@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from aiohttp import web
-import bot
+from src import ai
 
 LIST_REPLY = 'Хакатоны алхам:\n\n- Багаа бүрдүүлнэ.\n- Санаагаа сонгоно.\n- Төслөө танилцуулна.\n\nАсуулт байна уу?'
 CODE_REPLY = 'Python дээр ингэж бичнэ:\n\n```python\nimport requests\n\nprint(requests.get(url, timeout=10).json())\n```\n\nТуршаад үзээрэй.'
@@ -47,7 +47,7 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         site = web.TCPSite(self.runner, '127.0.0.1', 0)
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
-        self.config = patch.multiple(bot, NVIDIA_API_KEY='test-key', NVIDIA_BASE_URL=f'http://127.0.0.1:{port}', NVIDIA_MODEL='test-model')
+        self.config = patch.multiple(ai, NVIDIA_API_KEY='test-key', NVIDIA_BASE_URL=f'http://127.0.0.1:{port}', NVIDIA_MODEL='test-model')
         self.config.start()
 
     async def asyncTearDown(self):
@@ -55,36 +55,36 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         await self.runner.cleanup()
 
     async def test_answer_sends_system_context_and_bearer_key(self):
-        self.assertEqual(await bot.ask_hackathon_ai('When?'), 'Сайн байна уу!')
+        self.assertEqual(await ai.ask_hackathon_ai('When?'), 'Сайн байна уу!')
         self.assertEqual(self.authorization, 'Bearer test-key')
         self.assertEqual(self.request['model'], 'test-model')
         self.assertEqual(self.request['messages'], [
-            {'role': 'system', 'content': bot.SYSTEM_INSTRUCTION},
+            {'role': 'system', 'content': ai.SYSTEM_INSTRUCTION},
             {'role': 'user', 'content': 'When?'},
         ])
 
     async def test_missing_key_does_not_send_request(self):
-        with patch.object(bot, 'NVIDIA_API_KEY', ''):
-            self.assertIn('NVIDIA_API_KEY', await bot.ask_hackathon_ai('test'))
+        with patch.object(ai, 'NVIDIA_API_KEY', ''):
+            self.assertIn('NVIDIA_API_KEY', await ai.ask_hackathon_ai('test'))
         self.assertIsNone(self.request)
 
     async def test_rate_limit_and_auth_errors(self):
         for status, expected in [(429, '⏳'), (401, '🔑'), (403, '🔑'), (500, '⚠️')]:
             self.status = status
-            self.assertIn(expected, await bot.ask_hackathon_ai('test'))
+            self.assertIn(expected, await ai.ask_hackathon_ai('test'))
 
     async def test_empty_and_malformed_responses(self):
         for payload in [{}, {'choices': []}, {'choices': [{'message': {'content': None}}]}]:
             self.payload = payload
-            self.assertIn('support-ticket', await bot.ask_hackathon_ai('test'))
+            self.assertIn('support-ticket', await ai.ask_hackathon_ai('test'))
 
     async def test_long_answer_is_preserved(self):
         # Cyrillic, not Latin: a long answer that happens to be one repeated
         # character shouldn't be mistaken for script drift or a repeated phrase.
         self.payload['choices'][0]['message']['content'] = 'ба' * 1100
-        answer = await bot.ask_hackathon_ai('test')
+        answer = await ai.ask_hackathon_ai('test')
         self.assertEqual(len(answer), 2200)
-        self.assertIsInstance(answer, bot.AIAnswer)
+        self.assertIsInstance(answer, ai.AIAnswer)
 
     async def test_private_information_never_reaches_provider(self):
         for question, history in [
@@ -92,12 +92,12 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
             ('Call 99112233', None),
             ('continue', [{'role': 'user', 'content': 'person@example.com'}]),
         ]:
-            self.assertIn('🛡️', await bot.ask_hackathon_ai(question, conversation=history))
+            self.assertIn('🛡️', await ai.ask_hackathon_ai(question, conversation=history))
             self.assertIsNone(self.request)
 
     async def test_conversation_is_sent_before_current_question(self):
         history = [{'role': 'user', 'content': 'hello'}, {'role': 'assistant', 'content': 'hi'}]
-        await bot.ask_hackathon_ai('continue', conversation=history)
+        await ai.ask_hackathon_ai('continue', conversation=history)
         self.assertEqual(self.request['messages'][1:-1], history)
         self.assertEqual(self.request['messages'][-1], {'role': 'user', 'content': 'continue'})
 
@@ -105,45 +105,45 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         for text in (LIST_REPLY, CODE_REPLY, ENGLISH_REPLY):
             self.call_count = 0
             self.payload = reply(text)
-            answer = await bot.ask_hackathon_ai('test')
+            answer = await ai.ask_hackathon_ai('test')
             self.assertEqual(answer, text)
-            self.assertIsInstance(answer, bot.AIAnswer)
+            self.assertIsInstance(answer, ai.AIAnswer)
             self.assertEqual(self.call_count, 1)
 
     async def test_looping_or_drifted_reply_is_asked_again(self):
         for bad in (LOOP, f'{LONG_START} {LOOP}', DRIFTED_REPLY):
             self.call_count = 0
             self.payloads = [reply(bad, 'length'), reply(LIST_REPLY)]
-            self.assertEqual(await bot.ask_hackathon_ai('test'), LIST_REPLY)
+            self.assertEqual(await ai.ask_hackathon_ai('test'), LIST_REPLY)
             self.assertEqual(self.call_count, 2)
 
     async def test_falls_back_when_every_attempt_loops(self):
         self.payload = reply(LOOP)
-        self.assertIn('support-ticket', await bot.ask_hackathon_ai('test'))
+        self.assertIn('support-ticket', await ai.ask_hackathon_ai('test'))
         self.assertEqual(self.call_count, 3)
 
     async def test_latin_reply_is_still_sent_when_every_attempt_looks_drifted(self):
         self.payload = reply(DRIFTED_REPLY)
-        self.assertEqual(await bot.ask_hackathon_ai('latinaar bich'), DRIFTED_REPLY)
+        self.assertEqual(await ai.ask_hackathon_ai('latinaar bich'), DRIFTED_REPLY)
 
 
 class RepetitionTrimTests(unittest.TestCase):
     def test_normal_replies_are_returned_byte_for_byte(self):
         bullets = '\n'.join(f'- Зүйл {i}: энгийн тайлбар.' for i in range(10))
         for text in ('Богино хариулт.', LIST_REPLY, CODE_REPLY, ENGLISH_REPLY, bullets):
-            self.assertEqual(bot._trim_degenerate_repetition(text), text)
+            self.assertEqual(ai._trim_degenerate_repetition(text), text)
 
     def test_cuts_before_loop_and_keeps_line_breaks(self):
         start = LONG_START + ':\n\n- Нэгдүгээр зүйл.\n- Хоёрдугаар зүйл.'
-        self.assertEqual(bot._trim_degenerate_repetition(f'{start}\n\n{LOOP}'), start)
+        self.assertEqual(ai._trim_degenerate_repetition(f'{start}\n\n{LOOP}'), start)
 
     def test_returns_empty_when_loop_starts_immediately(self):
-        self.assertEqual(bot._trim_degenerate_repetition(LOOP), '')
+        self.assertEqual(ai._trim_degenerate_repetition(LOOP), '')
 
 
 class ScriptDriftTests(unittest.TestCase):
     def test_detects_the_reported_reply(self):
-        self.assertTrue(bot._has_script_drift(DRIFTED_REPLY))
+        self.assertTrue(ai._has_script_drift(DRIFTED_REPLY))
 
     def test_ignores_mongolian_english_code_and_names(self):
         for text in [
@@ -160,4 +160,4 @@ class ScriptDriftTests(unittest.TestCase):
             'Бүртгүүлэх холбоос:\n\nhttps://example.com/hackathon/register/team',
             'Санал болгох технологи:\n- Frontend: React, TypeScript, Tailwind CSS\n- Backend: FastAPI, PostgreSQL',
         ]:
-            self.assertFalse(bot._has_script_drift(text), text)
+            self.assertFalse(ai._has_script_drift(text), text)
