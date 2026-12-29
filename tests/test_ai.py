@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import web
@@ -58,10 +59,11 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await ai.ask_hackathon_ai('When?'), 'Сайн байна уу!')
         self.assertEqual(self.authorization, 'Bearer test-key')
         self.assertEqual(self.request['model'], 'test-model')
-        self.assertEqual(self.request['messages'], [
-            {'role': 'system', 'content': ai.SYSTEM_INSTRUCTION},
-            {'role': 'user', 'content': 'When?'},
-        ])
+        system, question = self.request['messages']
+        self.assertEqual(system['role'], 'system')
+        self.assertIn(ai.KNOWLEDGE_BASE, system['content'])
+        self.assertEqual(question, {'role': 'user', 'content': ai._with_reading_help('When?')})
+        self.assertEqual(self.request['chat_template_kwargs'], {'thinking': False, 'enable_thinking': False})
 
     async def test_missing_key_does_not_send_request(self):
         with patch.object(ai, 'NVIDIA_API_KEY', ''):
@@ -99,7 +101,7 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         history = [{'role': 'user', 'content': 'hello'}, {'role': 'assistant', 'content': 'hi'}]
         await ai.ask_hackathon_ai('continue', conversation=history)
         self.assertEqual(self.request['messages'][1:-1], history)
-        self.assertEqual(self.request['messages'][-1], {'role': 'user', 'content': 'continue'})
+        self.assertEqual(self.request['messages'][-1], {'role': 'user', 'content': ai._with_reading_help('continue')})
 
     async def test_clean_reply_is_sent_unchanged_without_retry(self):
         for text in (LIST_REPLY, CODE_REPLY, ENGLISH_REPLY):
@@ -109,6 +111,18 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(answer, text)
             self.assertIsInstance(answer, ai.AIAnswer)
             self.assertEqual(self.call_count, 1)
+
+    async def test_prompt_knows_the_server_and_has_no_empty_slots(self):
+        await ai.ask_hackathon_ai('guild id?', guild=SimpleNamespace(name='Test', id=42))
+        system = self.request['messages'][0]['content']
+        self.assertIn('guild ID 42', system)
+        self.assertNotRegex(system, r'\{(facts|model|now)\}')
+
+    async def test_note_to_self_is_never_shown(self):
+        self.payload = reply(f'<note>Сэр. Мэндэлж байна.</note>\n\n{LIST_REPLY}')
+        self.assertEqual(await ai.ask_hackathon_ai('ser'), LIST_REPLY)
+        self.payloads = [reply('<note>дуусаагүй тэмдэглэл', 'length'), reply(LIST_REPLY)]
+        self.assertEqual(await ai.ask_hackathon_ai('ser'), LIST_REPLY)
 
     async def test_looping_or_drifted_reply_is_asked_again(self):
         for bad in (LOOP, f'{LONG_START} {LOOP}', DRIFTED_REPLY):

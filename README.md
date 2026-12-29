@@ -14,8 +14,9 @@
 ```
 bot.py                    Эхлүүлэх файл: Discord event болон slash командууд
 src/
-  config.py               .env тохиргоо, AI-ийн системийн заавар
+  config.py               .env тохиргоо
   ai.py                   NVIDIA руу асуух, хариуг шалгах
+  latin.py                Латинаар бичсэн монголыг кирилл болгох
   chat.py                 Асуулт-хариултын урсгал, хүлээх хугацаа
   conversations.py        Ярианы түүх (SQLite)
   privacy.py              Утас, имэйл илрүүлэх
@@ -23,6 +24,7 @@ src/
   discord_utils.py        Role хайх, лог бичих
   server_blueprint.py     Серверийн суваг, role-ийн бүтэц
 data/knowledge_base.md    Хакатоны мэдлэгийн сан
+data/system_prompt.txt    Ботын зан чанар, ярих хэв маяг
 tests/                    Автомат тестүүд
 ```
 
@@ -53,14 +55,14 @@ tests/                    Автомат тестүүд
 
 [NVIDIA API Catalog](https://build.nvidia.com/)-оос API key үүсгэж `.env` файлын
 `NVIDIA_API_KEY=` мөрөнд оруулна. Gemini key ажиллахгүй. Key-гээ чатад бүү нийтлээрэй.
-Default model: `nvidia/nemotron-3.5-super-vl-120b-a12b`; өөр model ашиглах бол
+Default model: `qwen/qwen4-35b-a3b`; өөр model ашиглах бол
 `NVIDIA_MODEL`-д NVIDIA Catalog дахь **одоо идэвхтэй** model ID-г бичнэ — Catalog
 загваруудыг тогтмол "end of life" болгодог тул хуучин ID (жишээ нь
 `meta/llama-3.1-8b-instruct`, `nvidia/nemotron-3-ultra-550b-a55b`) алдаа өгч эхэлбэл
 [build.nvidia.com](https://build.nvidia.com/) дээрх идэвхтэй жагсаалтаас шинэ ID сонгоорой.
-NVIDIA-ийн "reasoning" загварууд (nemotron-3.5 цуврал гэх мэт) `chat_template_kwargs:
-{"thinking": false}` параметргүйгээр удаан бодож, заримдаа хоосон хариу өгдөг тул
-`src/ai.py` энэ параметрийг үргэлж дамжуулдаг.
+"Reasoning" загварууд `chat_template_kwargs` параметргүйгээр удаан бодож, заримдаа хоосон
+хариу өгдөг тул `src/ai.py` `enable_thinking: false` (Qwen), `thinking: false` (Nemotron)
+хоёрыг үргэлж хамт дамжуулдаг.
 [Албан ёсны Chat Completions API](https://docs.api.nvidia.com/nim/reference/)
 ашиглана. Бот ердийн асуултад ерөнхий мэдлэгээр хариулж, хакатоны асуултад л мэдлэгийн сангийн баталгаатай мэдээллийг ашиглана. AI ярианы сүүлийн 10 мессежийг `data/bot_conversations.sqlite3` SQLite файлд төхөөрөмж дээр хадгалж, 15 минут өнгөрсөн мөрүүдийг дараагийн цэвэрлэгээгээр устгана; энэ файл `.gitignore`-д орсон. Албан сайтын шинэчлэлийг хэрэглэгчид зааж өгнө; сайт руу автоматаар хүсэлт явуулдаггүй.
 
