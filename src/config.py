@@ -16,9 +16,11 @@ AI_SUPPORT_CHANNEL = os.getenv("AI_SUPPORT_CHANNEL", "🤖・ai-support").strip(
 
 KB_PATH = DATA_DIR / "knowledge_base.md"
 CONVERSATION_DB_PATH = DATA_DIR / "bot_conversations.sqlite3"
+# Railway replaces the code folder on every deploy; an attached volume keeps its files.
+MEMORY_DB_PATH = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or DATA_DIR) / "server_memory.sqlite3"
 KNOWLEDGE_BASE = KB_PATH.read_text(encoding="utf-8")
 
-# data/system_prompt.txt holds the bot's personality; {now} is filled in for every message.
+# data/system_prompt.txt holds the bot's personality; {now}, {memory} and {recent} are filled in for every message.
 SYSTEM_PROMPT = (
     (DATA_DIR / "system_prompt.txt").read_text(encoding="utf-8")
     .replace("{facts}", KNOWLEDGE_BASE)

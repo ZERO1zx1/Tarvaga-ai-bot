@@ -6,12 +6,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from src.chat import BUSY_MESSAGE, active_users, respond_to_question
+from src.chat import BUSY_MESSAGE, active_users, respond_to_question, server_memory
 from src.config import AI_SUPPORT_CHANNEL, BOT_DISPLAY_NAME, DISCORD_TOKEN
 from src.conversations import clear_history, purge_expired
 from src.discord_utils import find_role_by_key, log_event
 from src.privacy import contains_pii
 from src.server_blueprint import REACTION_ROLE_EMOJI_MAP, TICKET_PANEL_EMBED, provision_server
+from src.server_memory import LEARN_EVERY, recent_chat
 from src.views import RoleSelectView, TicketCloseView, TicketOpenView, build_welcome_embed, post_reaction_role_panel
 
 intents = discord.Intents.default()
@@ -57,6 +58,7 @@ async def on_ready():
                 print(f"[READY] Nickname update failed in {guild.name}: {type(exc).__name__}")
     bot.add_view(TicketOpenView())
     bot.add_view(TicketCloseView())
+    server_memory.start(bot.guilds)
     try:
         synced = await bot.tree.sync()
         print(f"[READY] {bot.user} logged in | Synced {len(synced)} slash command(s)")
@@ -191,9 +193,29 @@ async def ask_slash(interaction: discord.Interaction, question: str):
     async def send(text):
         await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions.none())
 
+    recent = await recent_chat(interaction.channel, bot.user) if interaction.channel else ""
     await respond_to_question(
-        question, interaction.guild, interaction.channel_id or 0, interaction.user.id, send,
+        question, interaction.guild, interaction.channel_id or 0, interaction.user.id, send, recent,
     )
+
+
+@bot.tree.command(name="memory", description="Бот серверийн чатаас юу сурснаа харуулна, эсвэл арилгана (Admin)")
+@app_commands.describe(clear="Сурсан бүхнээ мартуулах")
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.guild_only()
+async def memory_slash(interaction: discord.Interaction, clear: bool = False):
+    if clear:
+        await asyncio.to_thread(server_memory.clear, interaction.guild.id)
+        await interaction.response.send_message("✅ Чатаас сурсан бүхнээ мартлаа. Одооноос шинээр сурна.", ephemeral=True)
+        return
+    notes, updated_at = await asyncio.to_thread(server_memory.load, interaction.guild.id)
+    waiting = len(server_memory.pending.get(interaction.guild.id, []))
+    embed = discord.Embed(title="🧠 Чатаас сурсан зүйлс", description=notes or "Одоогоор тэмдэглэл алга.", color=discord.Color.teal())
+    if updated_at:
+        embed.add_field(name="Сүүлд шинэчилсэн", value=discord.utils.format_dt(datetime.fromtimestamp(updated_at, timezone.utc), "R"))
+    embed.set_footer(text=f"{waiting}/{LEARN_EVERY} шинэ мессеж хуримтлагдсан. {LEARN_EVERY} болоход тэмдэглэл шинэчлэгдэнэ.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="forget", description="Энэ суваг дахь өөрийн AI ярианы түүхийг арилгах")
@@ -283,6 +305,7 @@ async def on_message(message: discord.Message):
         )
         return
 
+    server_memory.notice(message)
     await bot.process_commands(message)
 
     ch_name = message.channel.name.lower()
@@ -301,12 +324,13 @@ async def on_message(message: discord.Message):
         await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
 
     async with message.channel.typing():
+        recent = await recent_chat(message.channel, bot.user, before=message)
         await respond_to_question(
-            content, message.guild, message.channel.id, message.author.id, send,
+            content, message.guild, message.channel.id, message.author.id, send, recent,
         )
 
 
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
         raise RuntimeError("DISCORD_TOKEN .env файлд тохируулаагүй байна.")
-    bot.run(DISCORD_TOKEN)
+    bot.run(DISCORD_TOKEN, root_logger=True)

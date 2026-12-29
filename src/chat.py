@@ -2,15 +2,18 @@ import asyncio
 import sqlite3
 import time
 
-from src.ai import AIAnswer, ask_hackathon_ai
+from src.ai import AIAnswer, ask_ai, ask_hackathon_ai
+from src.config import MEMORY_DB_PATH
 from src.conversations import load_history, save_turn
 from src.privacy import contains_pii
+from src.server_memory import ServerMemory
 
 USER_COOLDOWN_SEC = 5.0
 MAX_QUESTION_CHARS = 4000
 BUSY_MESSAGE = "⏳ Өмнөх асуултад тань хариулж байна. Хариу ирсний дараа үргэлжлүүлээрэй."
 _last_asked: dict[int, float] = {}
 active_users: set[int] = set()
+server_memory = ServerMemory(MEMORY_DB_PATH, ask_ai)
 
 
 def split_answer(text: str, limit: int = 1900) -> list[str]:
@@ -28,7 +31,7 @@ def split_answer(text: str, limit: int = 1900) -> list[str]:
     return parts
 
 
-async def respond_to_question(question, guild, channel_id, user_id, send):
+async def respond_to_question(question, guild, channel_id, user_id, send, recent=""):
     """Serialize each user's requests through delivery and persistence."""
     question = question.strip()
     if not question or len(question) > MAX_QUESTION_CHARS:
@@ -52,7 +55,8 @@ async def respond_to_question(question, guild, channel_id, user_id, send):
     scope = (guild.id if guild else 0, channel_id, user_id)
     try:
         history = await asyncio.to_thread(load_history, *scope)
-        answer = await ask_hackathon_ai(question, guild, history)
+        notes = await server_memory.notes_for(guild)
+        answer = await ask_hackathon_ai(question, guild, history, notes, recent)
         for part in split_answer(answer):
             await send(part)
         if isinstance(answer, AIAnswer):

@@ -113,10 +113,12 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.call_count, 1)
 
     async def test_prompt_knows_the_server_and_has_no_empty_slots(self):
-        await ai.ask_hackathon_ai('guild id?', guild=SimpleNamespace(name='Test', id=42))
+        await ai.ask_hackathon_ai('guild id?', guild=SimpleNamespace(name='Test', id=42), notes='- yg = яг', recent='Бат: sain uu')
         system = self.request['messages'][0]['content']
         self.assertIn('guild ID 42', system)
-        self.assertNotRegex(system, r'\{(facts|model|now)\}')
+        self.assertIn('- yg = яг', system)
+        self.assertIn('Бат: sain uu', system)
+        self.assertNotRegex(system, r'\{(facts|model|now|memory|recent)\}')
 
     async def test_note_to_self_is_never_shown(self):
         self.payload = reply(f'<note>Сэр. Мэндэлж байна.</note>\n\n{LIST_REPLY}')

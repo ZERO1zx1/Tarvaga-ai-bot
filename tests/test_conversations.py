@@ -43,19 +43,21 @@ class ConversationTests(unittest.TestCase):
 class SlashHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_slash_loads_and_saves_scoped_history(self):
         interaction = SimpleNamespace(
-            guild=SimpleNamespace(id=1), channel_id=2, user=SimpleNamespace(id=3),
+            guild=SimpleNamespace(id=1), channel=None, channel_id=2, user=SimpleNamespace(id=3),
             response=SimpleNamespace(defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
         )
         history = [{'role': 'user', 'content': 'previous'}]
         with patch.dict(chat._last_asked, {}, clear=True), patch.object(
+            chat.server_memory, 'load', return_value=('- yg = яг', 1.0),
+        ), patch.object(
             chat, 'load_history', return_value=history,
         ) as load, patch.object(chat, 'save_turn') as save, patch.object(
             chat, 'ask_hackathon_ai', new=AsyncMock(return_value=chat.AIAnswer('answer')),
         ) as ai:
             await bot.ask_slash.callback(interaction, 'question')
         load.assert_called_once_with(1, 2, 3)
-        ai.assert_awaited_once_with('question', interaction.guild, history)
+        ai.assert_awaited_once_with('question', interaction.guild, history, '- yg = яг', '')
         save.assert_called_once_with(1, 2, 3, 'question', 'answer')
 
 

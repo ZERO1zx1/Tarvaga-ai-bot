@@ -45,10 +45,11 @@ def _with_reading_help(message: str) -> str:
     return message + hint + _READ_FIRST
 
 
-def _system_prompt(guild: discord.Guild | None) -> str:
+def _system_prompt(guild: discord.Guild | None, notes: str = "", recent: str = "") -> str:
     place = f"Server: {guild.name} (guild ID {guild.id})" if guild else "A private chat"
     now = f"- {datetime.now(_ULAANBAATAR):%Y-%m-%d %H:%M, %A}, Ulaanbaatar time\n- {place}"
-    return SYSTEM_PROMPT.replace("{now}", now)
+    prompt = SYSTEM_PROMPT.replace("{now}", now)
+    return prompt.replace("{memory}", notes or "(nothing yet)").replace("{recent}", recent or "(none)")
 
 
 def _visible_reply(text: str) -> str:
@@ -91,20 +92,14 @@ def _trim_degenerate_repetition(text: str) -> str:
     return trimmed if len(trimmed) >= 80 else ""
 
 
-async def _post_nvidia(
-    question: str, conversation: list[dict[str, str]] | None, guild: discord.Guild | None = None,
-) -> dict:
+async def _post_nvidia(messages: list[dict[str, str]]) -> dict:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
         async with session.post(
             f"{NVIDIA_BASE_URL}/chat/completions",
             headers={"Authorization": f"Bearer {NVIDIA_API_KEY}"},
             json={
                 "model": NVIDIA_MODEL,
-                "messages": [
-                    {"role": "system", "content": _system_prompt(guild)},
-                    *(conversation or []),
-                    {"role": "user", "content": _with_reading_help(question)},
-                ],
+                "messages": messages,
                 "temperature": 0.5,
                 "top_p": 0.8,  # Qwen's recommended setting; without it digits and letters sometimes go missing.
                 "max_tokens": 2000,
@@ -125,10 +120,18 @@ def _extract_answer(data: dict) -> tuple[str, str | None]:
     return _visible_reply(choices[0].get("message", {}).get("content") or ""), choices[0].get("finish_reason")
 
 
+async def ask_ai(messages: list[dict[str, str]]) -> str:
+    """The model's plain answer, for the bot's own work rather than a reply to someone."""
+    text, _ = _extract_answer(await _post_nvidia(messages))
+    return _trim_degenerate_repetition(text)
+
+
 async def ask_hackathon_ai(
     question: str,
     guild: discord.Guild | None = None,
     conversation: list[dict[str, str]] | None = None,
+    notes: str = "",
+    recent: str = "",
 ) -> str:
     # Enforce this at the provider boundary, including staff-channel mentions.
     if contains_pii(question) or any(contains_pii(item.get("content", "")) for item in (conversation or [])):
@@ -139,10 +142,15 @@ async def ask_hackathon_ai(
             "Мэдээллийг `#📌・welcome`, `#🛡️・rules-and-safety`, `#📅・schedule-and-judging` сувгуудаас харна уу."
         )
 
+    messages = [
+        {"role": "system", "content": _system_prompt(guild, notes, recent)},
+        *(conversation or []),
+        {"role": "user", "content": _with_reading_help(question)},
+    ]
     try:
         answer, finish_reason = "", None
         for _ in range(_MAX_AI_ATTEMPTS):
-            raw, raw_finish = _extract_answer(await _post_nvidia(question, conversation, guild))
+            raw, raw_finish = _extract_answer(await _post_nvidia(messages))
             usable = _trim_degenerate_repetition(raw)
             if usable and usable == raw and not _has_script_drift(raw):
                 answer, finish_reason = raw, raw_finish
