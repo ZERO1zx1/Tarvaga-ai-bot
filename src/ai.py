@@ -7,17 +7,19 @@ import discord
 
 from src.config import BOT_DISPLAY_NAME, KNOWLEDGE_BASE, NVIDIA_API_KEY, NVIDIA_BASE_URL, NVIDIA_MODEL, SYSTEM_PROMPT
 from src.discord_utils import log_event
-from src.latin import to_cyrillic
+from src.latin import has_glued_scripts, to_cyrillic
 from src.privacy import contains_pii
 
 _MAX_AI_ATTEMPTS = 3
+_RATE_LIMIT_WAITS = (2, 5)  # seconds to wait when NVIDIA says too many questions came at once
 _ULAANBAATAR = timezone(timedelta(hours=8))
+_WEEKDAYS = ("Даваа", "Мягмар", "Лхагва", "Пүрэв", "Баасан", "Бямба", "Ням")
 
 # Making the model read the message before it answers is what lets it understand
 # Latin-script Mongolian, jokes and short follow-ups.
 _READ_FIRST = (
-    "\n\n(Before replying, write <note>what the message says in correct Cyrillic, or in English if it is written in English; "
-    "what the person wants and their mood; the language to reply in</note>. After </note> write only your reply.)"
+    "\n\n(Before replying, write <meaning>what the message says in correct Cyrillic, or in English if it is written in English; "
+    "what the person wants and their mood; the language to reply in</meaning>. After </meaning> write only your reply.)"
 )
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]+")
 _SCRIPT_LETTER_RE = re.compile(r"[A-Za-z\u0400-\u04FF]")
@@ -45,18 +47,27 @@ def _with_reading_help(message: str) -> str:
     return message + hint + _READ_FIRST
 
 
+def _clock(today: datetime) -> str:
+    """Today and tomorrow with Mongolian weekday names, which the model gets wrong when it works them out itself."""
+    tomorrow = today + timedelta(days=1)
+    return (
+        f"{today:%Y-%m-%d %H:%M}, {_WEEKDAYS[today.weekday()]} гараг ({today:%A}), Ulaanbaatar time. "
+        f"Tomorrow is {tomorrow:%Y-%m-%d}, {_WEEKDAYS[tomorrow.weekday()]} гараг ({tomorrow:%A})"
+    )
+
+
 def _system_prompt(guild: discord.Guild | None, notes: str = "", recent: str = "") -> str:
     place = f"Server: {guild.name} (guild ID {guild.id})" if guild else "A private chat"
-    now = f"- {datetime.now(_ULAANBAATAR):%Y-%m-%d %H:%M, %A}, Ulaanbaatar time\n- {place}"
+    now = f"- {_clock(datetime.now(_ULAANBAATAR))}\n- {place}"
     prompt = SYSTEM_PROMPT.replace("{now}", now)
-    return prompt.replace("{memory}", notes or "(nothing yet)").replace("{recent}", recent or "(none)")
+    return prompt.replace("{memory}", notes or "(nothing yet)").replace("{recent}", recent or "(none that you can see)")
 
 
 def _visible_reply(text: str) -> str:
-    """Drop the <note> the model writes to itself; '' if it never finished the note."""
-    head, closed, rest = text.partition("</note>")
+    """Drop the <meaning> part the model writes to itself; '' if it never finished it."""
+    head, closed, rest = text.partition("</meaning>")
     reply = (rest if closed else head).strip()
-    return "" if "<note>" in reply else reply
+    return "" if "<meaning>" in reply else reply
 
 
 def _has_script_drift(text: str) -> bool:
@@ -93,24 +104,28 @@ def _trim_degenerate_repetition(text: str) -> str:
 
 
 async def _post_nvidia(messages: list[dict[str, str]]) -> dict:
+    request = {
+        "model": NVIDIA_MODEL,
+        "messages": messages,
+        "temperature": 0.5,
+        "top_p": 0.8,  # Qwen's recommended setting; without it digits and letters sometimes go missing.
+        "max_tokens": 2000,
+        "stream": False,
+        # Hidden reasoning can otherwise use up max_tokens and leave message.content empty.
+        # Qwen reads "enable_thinking", Nemotron reads "thinking".
+        "chat_template_kwargs": {"thinking": False, "enable_thinking": False},
+    }
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-        async with session.post(
-            f"{NVIDIA_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {NVIDIA_API_KEY}"},
-            json={
-                "model": NVIDIA_MODEL,
-                "messages": messages,
-                "temperature": 0.5,
-                "top_p": 0.8,  # Qwen's recommended setting; without it digits and letters sometimes go missing.
-                "max_tokens": 2000,
-                "stream": False,
-                # Hidden reasoning can otherwise use up max_tokens and leave message.content empty.
-                # Qwen reads "enable_thinking", Nemotron reads "thinking".
-                "chat_template_kwargs": {"thinking": False, "enable_thinking": False},
-            },
-        ) as response:
-            response.raise_for_status()
-            return await response.json()
+        for wait in (*_RATE_LIMIT_WAITS, None):
+            async with session.post(
+                f"{NVIDIA_BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {NVIDIA_API_KEY}"},
+                json=request,
+            ) as response:
+                if response.status != 429 or wait is None:
+                    response.raise_for_status()
+                    return await response.json()
+            await asyncio.sleep(wait)
 
 
 def _extract_answer(data: dict) -> tuple[str, str | None]:
@@ -152,7 +167,7 @@ async def ask_hackathon_ai(
         for _ in range(_MAX_AI_ATTEMPTS):
             raw, raw_finish = _extract_answer(await _post_nvidia(messages))
             usable = _trim_degenerate_repetition(raw)
-            if usable and usable == raw and not _has_script_drift(raw):
+            if usable and usable == raw and not _has_script_drift(raw) and not has_glued_scripts(raw):
                 answer, finish_reason = raw, raw_finish
                 break
             # Kept only as a last resort in case every attempt goes wrong.

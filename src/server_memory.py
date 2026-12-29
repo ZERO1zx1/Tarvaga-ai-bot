@@ -23,6 +23,7 @@ CATCH_UP_PER_CHANNEL = 100  # messages read in each channel after a restart
 RECENT_MESSAGES = 20  # latest messages of the channel shown with every question
 CHUNK_CHARS = 8000
 MAX_NOTES_CHARS = 2500
+PRIVATE_CHANNEL = "(This channel is private: you can't see what people wrote here, except messages to you. If someone asks about it, say exactly that.)"
 
 _PII_RE = re.compile(r"(?<!\d)(?:\+?976[\s\-]?)?[6-9]\d{7}(?!\d)|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _MENTION_RE = re.compile(r"<[@#:a][^>]*>")
@@ -66,9 +67,9 @@ def _with_spelling(text: str) -> str:
 
 
 async def recent_chat(channel, me, before=None) -> str:
-    """A public channel's latest messages as "name: text" lines, oldest first."""
+    """A public channel's latest messages as "name: text" lines, oldest first. Messages in private channels are never read."""
     if not _is_public(channel):
-        return ""
+        return PRIVATE_CHANNEL
     lines = []
     try:
         async for message in channel.history(limit=RECENT_MESSAGES, before=before):

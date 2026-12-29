@@ -5,6 +5,7 @@ The model misreads Latin-script Mongolian, so it gets this spelling next to the 
 import re
 
 _WORD_RE = re.compile(r"[a-z]+")
+_CODE_OR_LINK_RE = re.compile(r"https?://\S+|```.*?```|`[^`]*`|<[^>]*>", re.DOTALL)
 _ENGLISH_RE = re.compile(
     r"\b(?:the|is|are|to|of|and|for|with|you|your|it|this|that|can|from|will|what|how|when|where|why|do|does|i|my|should)\b"
 )
@@ -39,7 +40,12 @@ def _spell(match: re.Match) -> str:
 
 def to_cyrillic(text: str) -> str:
     """The Cyrillic spelling, or '' when the text has no Latin-script Mongolian."""
-    lowered = re.sub(r"https?://\S+|```.*?```|`[^`]*`|<[^>]*>", " ", text.lower(), flags=re.DOTALL)
+    lowered = _CODE_OR_LINK_RE.sub(" ", text.lower())
     if not _WORD_RE.search(lowered) or len(set(_ENGLISH_RE.findall(lowered))) >= 3:
         return ""
     return " ".join(_WORD_RE.sub(_spell, lowered).split())
+
+
+def has_glued_scripts(text: str) -> bool:
+    """True if a word slips from Cyrillic into Latin letters halfway, like "мэдээgarva": the reply came out garbled."""
+    return bool(re.search(r"[\u0400-\u04FF][A-Za-z]", _CODE_OR_LINK_RE.sub(" ", text)))

@@ -101,7 +101,7 @@ class ServerMemoryTests(unittest.IsolatedAsyncioTestCase):
         channel = Channel(["neg", ("hariult", ME), ("busad bot", SimpleNamespace(bot=True, display_name="X")), "utas 99112233", "hoyor"])
         self.assertEqual(await recent_chat(channel, ME), "Бат: neg [нэг]\nYou: hariult [хариулт]\nБат: hoyor [хоёр]")
         self.assertEqual(await recent_chat(Channel(["x"], readable=False), ME), "")
-        self.assertEqual(await recent_chat(Channel(["nuuts"], public=False), ME), "")
+        self.assertNotIn("nuuts", await recent_chat(Channel(["nuuts"], public=False), ME))
 
     def test_private_threads_are_not_public(self):
         """Support tickets are private threads in a public channel, and Discord reports that channel's permissions for them."""

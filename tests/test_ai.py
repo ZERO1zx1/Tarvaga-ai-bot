@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,7 +28,7 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.status = 200
         self.payload = {"choices": [{"message": {"content": "Сайн байна уу!"}}]}
-        self.payloads = None  # optional per-call sequence, for retry tests
+        self.payloads = self.statuses = None  # optional per-call sequences, for retry tests
         self.request = None
         self.call_count = 0
 
@@ -39,7 +40,8 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
                 payload = self.payloads[min(self.call_count - 1, len(self.payloads) - 1)]
             else:
                 payload = self.payload
-            return web.json_response(payload, status=self.status)
+            status = self.statuses[min(self.call_count, len(self.statuses)) - 1] if self.statuses else self.status
+            return web.json_response(payload, status=status)
 
         app = web.Application()
         app.router.add_post('/chat/completions', handler)
@@ -48,7 +50,7 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         site = web.TCPSite(self.runner, '127.0.0.1', 0)
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
-        self.config = patch.multiple(ai, NVIDIA_API_KEY='test-key', NVIDIA_BASE_URL=f'http://127.0.0.1:{port}', NVIDIA_MODEL='test-model')
+        self.config = patch.multiple(ai, NVIDIA_API_KEY='test-key', NVIDIA_BASE_URL=f'http://127.0.0.1:{port}', NVIDIA_MODEL='test-model', _RATE_LIMIT_WAITS=(0, 0))
         self.config.start()
 
     async def asyncTearDown(self):
@@ -74,6 +76,14 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         for status, expected in [(429, '⏳'), (401, '🔑'), (403, '🔑'), (500, '⚠️')]:
             self.status = status
             self.assertIn(expected, await ai.ask_hackathon_ai('test'))
+
+    async def test_rate_limit_is_retried_before_giving_up(self):
+        self.statuses = [429, 200]
+        self.assertEqual(await ai.ask_hackathon_ai('test'), 'Сайн байна уу!')
+        self.assertEqual(self.call_count, 2)
+        self.call_count, self.statuses = 0, [429]
+        self.assertIn('⏳', await ai.ask_hackathon_ai('test'))
+        self.assertEqual(self.call_count, 3)
 
     async def test_empty_and_malformed_responses(self):
         for payload in [{}, {'choices': []}, {'choices': [{'message': {'content': None}}]}]:
@@ -112,6 +122,16 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(answer, ai.AIAnswer)
             self.assertEqual(self.call_count, 1)
 
+    async def test_garbled_word_is_retried(self):
+        self.payloads = [reply('Шинэ мэдээgarva удахгүй гарна.'), reply(LIST_REPLY)]
+        self.assertEqual(await ai.ask_hackathon_ai('test'), LIST_REPLY)
+        self.assertEqual(self.call_count, 2)
+
+    def test_clock_names_the_weekdays_in_mongolian(self):
+        clock = ai._clock(datetime(2026, 12, 31, 14, 5))
+        self.assertIn('2026-12-31 14:05, Пүрэв гараг (Thursday)', clock)
+        self.assertIn('Tomorrow is 2027-01-01, Баасан гараг (Friday)', clock)
+
     async def test_prompt_knows_the_server_and_has_no_empty_slots(self):
         await ai.ask_hackathon_ai('guild id?', guild=SimpleNamespace(name='Test', id=42), notes='- yg = яг', recent='Бат: sain uu')
         system = self.request['messages'][0]['content']
@@ -121,9 +141,9 @@ class NvidiaTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(system, r'\{(facts|model|now|memory|recent)\}')
 
     async def test_note_to_self_is_never_shown(self):
-        self.payload = reply(f'<note>Сэр. Мэндэлж байна.</note>\n\n{LIST_REPLY}')
+        self.payload = reply(f'<meaning>Сэр. Мэндэлж байна.</meaning>\n\n{LIST_REPLY}')
         self.assertEqual(await ai.ask_hackathon_ai('ser'), LIST_REPLY)
-        self.payloads = [reply('<note>дуусаагүй тэмдэглэл', 'length'), reply(LIST_REPLY)]
+        self.payloads = [reply('<meaning>дуусаагүй тэмдэглэл', 'length'), reply(LIST_REPLY)]
         self.assertEqual(await ai.ask_hackathon_ai('ser'), LIST_REPLY)
 
     async def test_looping_or_drifted_reply_is_asked_again(self):
